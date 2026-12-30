@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 //go:embed index.html
@@ -38,12 +39,14 @@ type server struct {
 	gh          *gitHub
 	docker      containers
 	mux         *http.ServeMux
+	activity    *activity
 }
 
 func newServer(host, token string, gh *gitHub, d containers) *server {
-	s := &server{host: host, token: token, gh: gh, docker: d, mux: http.NewServeMux()}
+	s := &server{host: host, token: token, gh: gh, docker: d, mux: http.NewServeMux(), activity: newActivity(time.Now())}
 	s.mux.HandleFunc("GET /{$}", s.index)
 	s.mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "runner-deck") })
+	s.mux.HandleFunc("GET /api/alive", s.api(s.alive))
 	s.mux.HandleFunc("GET /api/targets", s.api(s.targets))
 	s.mux.HandleFunc("GET /api/runners", s.api(s.list))
 	s.mux.HandleFunc("POST /api/runners", s.api(s.create))
@@ -79,6 +82,8 @@ func (s *server) api(fn func(*http.Request) (any, error)) http.HandlerFunc {
 			fmt.Fprint(w, `{"error":"session expirée, relance runner-deck"}`)
 			return
 		}
+		s.activity.begin()
+		defer func() { s.activity.end(time.Now()) }()
 		out, err := fn(r)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -86,6 +91,12 @@ func (s *server) api(fn func(*http.Request) (any, error)) http.HandlerFunc {
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
+}
+
+// alive reste en attente tant que la fenêtre est ouverte.
+func (s *server) alive(r *http.Request) (any, error) {
+	<-r.Context().Done()
+	return nil, nil
 }
 
 func (s *server) targets(r *http.Request) (any, error) { return s.gh.targets(r.Context()) }

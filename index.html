@@ -82,6 +82,7 @@ async function api(path, body) {
   let res;
   try { res = await fetch("/api/" + path, opt); }
   catch { throw new Error("runner-deck ne répond plus, relance-le."); }
+  if (res.status === 403) location.reload(); // runner-deck a été relancé : nouveau jeton
   const data = await res.json();
   if (!res.ok) throw new Error(data.error);
   return data;
@@ -214,7 +215,13 @@ $("form").onsubmit = async e => {
   refresh(); showErrors();
 };
 
-loadTargets(); refresh();
+// Tant que cette requête est ouverte, runner-deck sait que la fenêtre existe.
+async function keepAlive() {
+  try { await api("alive"); } catch {}
+  setTimeout(keepAlive, 1000);
+}
+
+keepAlive(); loadTargets(); refresh();
 setInterval(refresh, 5000);
 </script>
 </body>

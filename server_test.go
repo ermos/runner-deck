@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeDocker struct {
@@ -126,6 +127,28 @@ func TestListStatus(t *testing.T) {
 	}
 	if len(out.Runners) != 2 || out.Runners[0].GitHub != "online" || out.Runners[1].GitHub != "busy" {
 		t.Errorf("états inattendus : %+v", out.Runners)
+	}
+}
+
+func TestStaysAliveWhileWindowOpen(t *testing.T) {
+	s, _, _ := setup(t)
+	later := time.Now().Add(time.Hour)
+	ctx, closeWindow := context.WithCancel(context.Background())
+	r := httptest.NewRequest("GET", "/api/alive", nil).WithContext(ctx)
+	r.Host = "local"
+	r.Header.Set("X-Token", "secret")
+	finished := make(chan struct{})
+	go func() { s.ServeHTTP(httptest.NewRecorder(), r); close(finished) }()
+	for s.activity.done(later) {
+		time.Sleep(time.Millisecond) // la requête n'est pas encore arrivée
+	}
+	closeWindow()
+	<-finished
+	if s.activity.done(time.Now()) {
+		t.Error("arrêt sans délai : un rechargement de page couperait le programme")
+	}
+	if !s.activity.done(later) {
+		t.Error("toujours actif après la fermeture de la fenêtre")
 	}
 }
 

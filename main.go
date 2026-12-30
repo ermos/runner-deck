@@ -50,7 +50,8 @@ func main() {
 		fmt.Println("Ni Edge ni Chrome trouvé, ouvre cette adresse dans ton navigateur.")
 		select {}
 	}
-	// La fenêtre est fermée : on quitte. Les runners continuent dans Docker.
+	// Fenêtres fermées : on quitte. Les runners continuent dans Docker.
+	srv.activity.wait()
 }
 
 func alreadyRunning() bool {
@@ -64,8 +65,8 @@ func alreadyRunning() bool {
 	return string(b) == "runner-deck"
 }
 
-// openWindow ouvre l'interface dans une fenêtre dédiée et bloque jusqu'à sa
-// fermeture. Elle renvoie false si aucun navigateur compatible n'est trouvé.
+// openWindow ouvre l'interface dans une fenêtre dédiée. Elle renvoie false si
+// aucun navigateur compatible n'est trouvé.
 func openWindow(url string) bool {
 	browser := findBrowser()
 	if browser == "" {
@@ -75,15 +76,10 @@ func openWindow(url string) bool {
 	if err != nil {
 		return false
 	}
-	// Un profil dédié garantit que le processus vit aussi longtemps que la fenêtre.
 	profile := filepath.Join(dir, "runner-deck", "window")
 	cmd := exec.Command(browser, "--app="+url, "--user-data-dir="+profile,
 		"--no-first-run", "--no-default-browser-check", "--window-size=1100,800")
-	if err := cmd.Start(); err != nil {
-		return false
-	}
-	_ = cmd.Wait()
-	return true
+	return cmd.Start() == nil
 }
 
 func findBrowser() string {
