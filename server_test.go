@@ -1,0 +1,137 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type fakeDocker struct {
+	items []container
+	specs []runnerSpec
+	calls []string
+}
+
+func (f *fakeDocker) list(context.Context) ([]container, error) { return f.items, nil }
+func (f *fakeDocker) ensureImage(context.Context) error         { return nil }
+func (f *fakeDocker) run(_ context.Context, s runnerSpec) error {
+	f.specs = append(f.specs, s)
+	return nil
+}
+func (f *fakeDocker) do(_ context.Context, action, name string) error {
+	f.calls = append(f.calls, action+" "+name)
+	return nil
+}
+func (f *fakeDocker) logs(context.Context, string) (string, error) { return "log", nil }
+
+// setup simule GitHub avec deux runners : « a » libre (id 1) et « b » occupé (id 2).
+func setup(t *testing.T) (*server, *fakeDocker, *[]string) {
+	t.Helper()
+	var hits []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == "DELETE":
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/registration-token"):
+			w.Write([]byte(`{"token":"REG"}`))
+		default:
+			w.Write([]byte(`{"runners":[{"id":1,"name":"a","status":"online"},{"id":2,"name":"b","status":"online","busy":true}]}`))
+		}
+	}))
+	t.Cleanup(api.Close)
+	gh := &gitHub{base: api.URL, http: api.Client(), token: func(context.Context) (string, error) { return "x", nil }}
+	d := &fakeDocker{items: []container{{Name: "a", State: "running", Target: "me/repo"}, {Name: "b", State: "running", Target: "me/repo"}}}
+	return newServer("local", "secret", gh, d), d, &hits
+}
+
+func do(s *server, method, path, body, token string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Host = "local"
+	r.Header.Set("X-Token", token)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func TestRejectsForeignRequests(t *testing.T) {
+	s, d, _ := setup(t)
+	if w := do(s, "POST", "/api/runners/a/remove", "{}", "wrong"); w.Code != http.StatusForbidden {
+		t.Errorf("mauvais jeton accepté : %d", w.Code)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Host = "evil.example"
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "secret") {
+		t.Errorf("hôte étranger accepté : %d", w.Code)
+	}
+	if len(d.calls) != 0 {
+		t.Errorf("actions exécutées : %v", d.calls)
+	}
+}
+
+func TestCreate(t *testing.T) {
+	s, d, hits := setup(t)
+	w := do(s, "POST", "/api/runners", `{"target":"my-org","name":"ci","labels":"x, y","count":2}`, "secret")
+	if w.Code != 200 || len(d.specs) != 2 {
+		t.Fatalf("code %d, specs %v : %s", w.Code, d.specs, w.Body)
+	}
+	if got := d.specs[0]; got.Token != "REG" || got.Labels != "x,y" || got.Name == d.specs[1].Name {
+		t.Errorf("spec inattendue : %+v", got)
+	}
+	if (*hits)[0] != "POST /orgs/my-org/actions/runners/registration-token" {
+		t.Errorf("appel inattendu : %v", *hits)
+	}
+}
+
+func TestValidation(t *testing.T) {
+	for _, c := range []createRequest{
+		{"", "n", "", 1}, {"a/b/c", "n", "", 1}, {"a/..", "n", "", 1}, {"a?x", "n", "", 1},
+		{"a/b", "-rm", "", 1}, {"a/b", "n", "x;y", 1}, {"a/b", "n", "", 0}, {"a/b", "n", "", 11},
+	} {
+		if c.validate() == nil {
+			t.Errorf("accepté à tort : %+v", c)
+		}
+	}
+}
+
+func TestRemove(t *testing.T) {
+	s, d, hits := setup(t)
+	if w := do(s, "POST", "/api/runners/a/remove", "{}", "secret"); w.Code != 200 {
+		t.Fatalf("suppression refusée : %s", w.Body)
+	}
+	if last := (*hits)[len(*hits)-1]; last != "DELETE /repos/me/repo/actions/runners/1" {
+		t.Errorf("dernier appel : %s", last)
+	}
+	// Occupé ou inconnu : le conteneur ne doit pas être touché.
+	for _, name := range []string{"b", "autre"} {
+		if w := do(s, "POST", "/api/runners/"+name+"/remove", "{}", "secret"); w.Code != 400 {
+			t.Errorf("%s : code %d", name, w.Code)
+		}
+	}
+	if len(d.calls) != 1 || d.calls[0] != "remove a" {
+		t.Errorf("actions : %v", d.calls)
+	}
+}
+
+func TestListStatus(t *testing.T) {
+	s, _, _ := setup(t)
+	var out struct{ Runners []Runner }
+	if err := json.Unmarshal(do(s, "GET", "/api/runners", "", "secret").Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Runners) != 2 || out.Runners[0].GitHub != "online" || out.Runners[1].GitHub != "busy" {
+		t.Errorf("états inattendus : %+v", out.Runners)
+	}
+}
+
+func TestParseContainers(t *testing.T) {
+	got := parseContainers("ci-1\trunning\tUp 2 minutes\tme/repo\tx,y\r\nci-2\texited\tExited (0)\torg\t\n")
+	if len(got) != 2 || got[0].Labels != "x,y" || got[1].Target != "org" || got[1].Labels != "" {
+		t.Errorf("analyse incorrecte : %+v", got)
+	}
+}

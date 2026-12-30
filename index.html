@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>runner-deck</title>
+<style>
+:root { color-scheme: light dark; --bg:#f5f6f4; --panel:#fff; --text:#1c211e; --dim:#5d6760; --line:#d9ddd9; --accent:#1f6f4a; --on:#fff; --bad:#b3372b; --warn:#8a5a00; }
+@media (prefers-color-scheme: dark) { :root { --bg:#141816; --panel:#1c221f; --text:#e6ebe7; --dim:#9aa69e; --line:#313a35; --accent:#5cc494; --on:#0d1a13; --bad:#f08a7e; --warn:#e2b04f; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 "Segoe UI",system-ui,sans-serif; }
+main { max-width:1040px; margin:0 auto; padding:24px; }
+h1 { font-size:20px; margin:0 0 20px; }
+h2 { font-size:16px; margin:0 0 12px; }
+section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:20px; margin-bottom:20px; }
+form { display:grid; grid-template-columns:2fr 1fr 1.4fr 90px auto; gap:12px; align-items:end; }
+label { display:block; font-size:13px; color:var(--dim); }
+input { width:100%; margin-top:4px; padding:8px 10px; font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:6px; }
+button { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--line); background:transparent; color:var(--text); cursor:pointer; white-space:nowrap; }
+button:hover { border-color:var(--accent); }
+button:disabled { opacity:.5; cursor:default; }
+button.main { background:var(--accent); border-color:var(--accent); color:var(--on); font-weight:600; }
+button.danger { color:var(--bad); }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#hint { margin:12px 0 0; font-size:13px; color:var(--dim); }
+#hint.warn { color:var(--warn); }
+#msg { padding:10px 14px; border:1px solid var(--bad); color:var(--bad); border-radius:8px; margin-bottom:20px; overflow-wrap:anywhere; }
+.row { display:grid; grid-template-columns:1fr 150px auto; gap:16px; align-items:center; padding:12px 0; border-top:1px solid var(--line); }
+.name { font-weight:600; overflow-wrap:anywhere; }
+.sub { font-size:13px; color:var(--dim); overflow-wrap:anywhere; }
+.status::before { content:""; display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--dim); margin-right:8px; }
+.status.ok::before { background:var(--accent); } .status.busy::before { background:var(--warn); } .status.bad::before { background:var(--bad); }
+.actions { display:flex; gap:8px; }
+.actions button { padding:5px 10px; font-size:13px; }
+dialog { width:min(900px,92vw); background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:20px; }
+dialog::backdrop { background:rgba(0,0,0,.5); }
+pre { height:55vh; overflow:auto; background:var(--bg); padding:12px; border-radius:6px; font:12px/1.5 Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+[hidden] { display:none !important; }
+@media (max-width:820px) { form { grid-template-columns:1fr 1fr; } .row { grid-template-columns:1fr; gap:8px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>runner-deck</h1>
+  <div id="msg" role="alert" hidden></div>
+
+  <section>
+    <h2>Lancer des runners</h2>
+    <form id="form">
+      <label>Dépôt ou organisation
+        <input id="target" list="targets" required placeholder="Chargement…" autocomplete="off">
+        <datalist id="targets"></datalist>
+      </label>
+      <label>Nom <input id="name" value="local" required maxlength="50"></label>
+      <label>Labels en plus <input id="labels" placeholder="docker,rapide"></label>
+      <label>Nombre <input id="count" type="number" min="1" max="10" value="1" required></label>
+      <button class="main" id="go">Lancer</button>
+    </form>
+    <p id="hint">Dans ton workflow : <code>runs-on: self-hosted</code></p>
+  </section>
+
+  <section>
+    <h2>Runners sur cette machine</h2>
+    <div id="list"><p class="sub">Chargement…</p></div>
+  </section>
+</main>
+
+<dialog id="logs">
+  <h2 id="logTitle"></h2>
+  <pre id="logText" tabindex="0"></pre>
+  <button id="logClose">Fermer</button>
+</dialog>
+
+<script>
+const TOKEN = "{{TOKEN}}";
+const $ = id => document.getElementById(id);
+let targets = [];
+
+async function api(path, body) {
+  const opt = { headers: { "X-Token": TOKEN } };
+  if (body !== undefined) { opt.method = "POST"; opt.body = JSON.stringify(body); }
+  let res;
+  try { res = await fetch("/api/" + path, opt); }
+  catch { throw new Error("runner-deck ne répond plus, relance-le."); }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+
+// Les erreurs d'action restent affichées ; celles du rafraîchissement s'effacent seules.
+let actionError = "", pollError = "", targetError = "";
+function showErrors() {
+  const text = [actionError, targetError, pollError].filter((e, i, a) => e && a.indexOf(e) === i).join("\n");
+  $("msg").textContent = text;
+  $("msg").hidden = !text;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+function status(r) {
+  if (r.state === "restarting") return ["bad", "Redémarre en boucle"];
+  if (r.state !== "running") return ["", "Arrêté"];
+  return {
+    online: ["ok", "Prêt"], busy: ["busy", "Job en cours"],
+    offline: ["", "Connexion…"], absent: ["", "Enregistrement…"],
+  }[r.github] || ["", "État GitHub inconnu"];
+}
+
+const pending = new Set();
+
+function render(runners) {
+  const box = $("list");
+  if (!runners.length) {
+    box.replaceChildren(el("p", "sub", "Aucun runner. Choisis un dépôt ou une organisation ci-dessus pour en lancer un."));
+    return;
+  }
+  box.replaceChildren(...runners.map(r => {
+    const row = el("div", "row"), info = el("div"), acts = el("div", "actions");
+    info.append(el("div", "name", r.name),
+      el("div", "sub", [r.target, r.labels, r.detail].filter(Boolean).join(" · ")));
+    const [cls, text] = status(r);
+    const button = (label, fn, c) => {
+      const b = el("button", c, label);
+      b.disabled = pending.has(r.name);
+      b.onclick = fn;
+      acts.append(b);
+    };
+    const on = r.state === "running" || r.state === "restarting";
+    button("Logs", () => openLogs(r.name));
+    button(on ? "Arrêter" : "Démarrer", () => act(r.name, on ? "stop" : "start"));
+    button("Supprimer", () => {
+      if (confirm(`Supprimer ${r.name} de cette machine et de GitHub ?`)) act(r.name, "remove");
+    }, "danger");
+    row.append(info, el("div", "status " + cls, text), acts);
+    return row;
+  }));
+}
+
+let last = "", refreshing = false;
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const data = await api("runners");
+    pollError = data.warning;
+    const key = JSON.stringify(data.runners) + [...pending];
+    if (key !== last) { last = key; render(data.runners); }
+  } catch (e) { pollError = e.message; }
+  finally { refreshing = false; }
+  showErrors();
+}
+
+async function act(name, action) {
+  pending.add(name); actionError = "";
+  $("list").querySelectorAll(".row").forEach(row => {
+    if (row.querySelector(".name").textContent === name) row.querySelectorAll("button").forEach(b => b.disabled = true);
+  });
+  try { await api(`runners/${encodeURIComponent(name)}/${action}`, {}); }
+  catch (e) { actionError = e.message; }
+  pending.delete(name); last = "";
+  refresh(); showErrors();
+}
+
+async function openLogs(name) {
+  $("logTitle").textContent = name;
+  $("logText").textContent = "Chargement…";
+  $("logs").showModal();
+  try { $("logText").textContent = (await api(`runners/${encodeURIComponent(name)}/logs`)).logs || "Pas encore de logs."; }
+  catch (e) { $("logText").textContent = e.message; }
+  $("logText").scrollTop = $("logText").scrollHeight;
+}
+$("logClose").onclick = () => $("logs").close();
+
+async function loadTargets() {
+  try {
+    targets = await api("targets");
+    targetError = "";
+    $("targets").replaceChildren(...targets.map(t => {
+      const o = el("option");
+      o.value = t.name;
+      o.label = t.kind === "org" ? "Organisation" : t.public ? "Dépôt public" : "Dépôt privé";
+      return o;
+    }));
+    $("target").placeholder = "Tape pour chercher";
+  } catch (e) {
+    targetError = e.message;
+    $("target").placeholder = "organisation ou propriétaire/dépôt";
+    setTimeout(loadTargets, 10000);
+  }
+  showErrors();
+}
+
+$("target").oninput = () => {
+  const t = targets.find(t => t.name === $("target").value);
+  const risky = !!(t && t.public);
+  $("hint").className = risky ? "warn" : "";
+  if (risky) $("hint").textContent = "Dépôt public : une pull request venue d'un fork peut exécuter du code sur ce runner. Exige une approbation dans Settings > Actions.";
+  else $("hint").innerHTML = "Dans ton workflow : <code>runs-on: self-hosted</code>";
+};
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  actionError = ""; showErrors();
+  $("go").disabled = true; $("go").textContent = "Lancement…";
+  try {
+    await api("runners", { target: $("target").value.trim(), name: $("name").value.trim(), labels: $("labels").value, count: +$("count").value });
+  } catch (err) { actionError = err.message; }
+  $("go").disabled = false; $("go").textContent = "Lancer";
+  refresh(); showErrors();
+};
+
+loadTargets(); refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
