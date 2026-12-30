@@ -2,11 +2,11 @@
 
 Une petite fenêtre pour lancer des runners GitHub Actions self-hosted sur ta machine et les rattacher à un dépôt ou une organisation.
 
-Chaque runner est un conteneur Docker Linux basé sur l'image officielle `ghcr.io/actions/actions-runner`.
+Chaque runner est un conteneur Docker Linux basé sur l'image `myoung34/github-runner`. Il a son propre Docker : `docker build`, buildx, `services:` et `container:` fonctionnent dans les jobs.
 
 ## Prérequis
 
-- Docker Desktop démarré
+- Docker Desktop démarré, avec assez de RAM (Settings > Resources) : compte 3 à 4 Go par runner
 - [GitHub CLI](https://cli.github.com) connecté : `gh auth login -s admin:org`
   (`admin:org` ne sert qu'aux runners d'organisation)
 - Edge ou Chrome pour la fenêtre
@@ -38,11 +38,12 @@ La fenêtre liste aussi les runners externes (serveurs, autres machines). GitHub
 ```
 
 - La variable n'est posée que si un runner de ce PC est en ligne. Elle est retirée à la fermeture de la fenêtre et reposée au lancement suivant.
-- Laisse sur tes serveurs les jobs qui ont besoin de Docker, avec un label à eux : `runs-on: [self-hosted, vps]`.
+- Un job qui doit rester sur un serveur garde un label à lui : `runs-on: [self-hosted, vps]`.
 - Si le PC s'éteint brutalement, la variable reste en place et les jobs attendent. Relance runner-deck, ou supprime-la : `gh variable delete RUNNER_DECK -R propriétaire/dépôt`.
 
 ## Sécurité
 
+- **Conteneurs privilégiés :** le Docker de chaque runner exige `--privileged`. Les jobs ne voient pas tes autres conteneurs, mais un job malveillant pourrait sortir du sien. N'y exécute que du code de confiance.
 - **Dépôts publics :** une pull request venue d'un fork peut exécuter du code sur ton runner. Préfère les dépôts privés, ou exige une approbation pour tous les contributeurs externes.
 - Le jeton GitHub est lu depuis `gh` à chaque appel, jamais enregistré par runner-deck.
 - L'interface n'écoute que sur `127.0.0.1` et exige un jeton de session.
@@ -50,7 +51,7 @@ La fenêtre liste aussi les runners externes (serveurs, autres machines). GitHub
 ## Limites
 
 - Runners Linux uniquement, pas de jobs Windows.
-- Pas d'accès à Docker dans les jobs : `docker build`, `container:` et `services:` ne fonctionnent pas.
+- Chaque runner garde ses propres images Docker : compte plusieurs Go de disque par runner. Le supprimer les efface.
 - Un runner garde ses fichiers d'un job à l'autre.
 
 ## Licence

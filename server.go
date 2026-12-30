@@ -258,6 +258,8 @@ type createRequest struct {
 	Name   string `json:"name"`
 	Labels string `json:"labels"`
 	Count  int    `json:"count"`
+	// Memory est la RAM maximale de chaque runner, jobs Docker compris, en Go.
+	Memory float64 `json:"memory"`
 }
 
 func (c *createRequest) validate() error {
@@ -271,8 +273,34 @@ func (c *createRequest) validate() error {
 	if c.Labels != "" && !labelsRe.MatchString(c.Labels) {
 		return errors.New("labels invalides : sépare-les par des virgules")
 	}
+	if c.Memory < 1 || c.Memory > 64 {
+		return errors.New("la RAM par runner doit être entre 1 et 64 Go")
+	}
 	if c.Count < 1 || c.Count > maxPerCreate {
 		return fmt.Errorf("le nombre de runners doit être entre 1 et %d", maxPerCreate)
+	}
+	return nil
+}
+
+// checkMemory refuse de promettre plus de RAM que Docker n'en a : au-delà, un
+// pic de plusieurs jobs fige tout le moteur.
+func (s *server) checkMemory(ctx context.Context, wanted int) error {
+	total, err := s.docker.memory(ctx)
+	if err != nil {
+		return err
+	}
+	cs, err := s.docker.list(ctx)
+	if err != nil {
+		return err
+	}
+	used := 0
+	for _, c := range cs {
+		used += c.Memory
+	}
+	if used+wanted > total {
+		gb := func(m int) float64 { return float64(m) / 1024 }
+		return fmt.Errorf("pas assez de RAM : Docker a %.1f Go, %.1f déjà réservés, %.1f demandés. Baisse la RAM ou le nombre, ou augmente la mémoire dans Docker Desktop > Settings > Resources",
+			gb(total), gb(used), gb(wanted))
 	}
 	return nil
 }
@@ -287,6 +315,10 @@ func (s *server) create(r *http.Request) (any, error) {
 	}
 	// Fermer la fenêtre ne doit pas laisser une création à moitié faite.
 	ctx := context.WithoutCancel(r.Context())
+	mem := int(req.Memory * 1024)
+	if err := s.checkMemory(ctx, mem*req.Count); err != nil {
+		return nil, err
+	}
 	if err := s.docker.ensureImage(ctx); err != nil {
 		return nil, err
 	}
@@ -297,7 +329,7 @@ func (s *server) create(r *http.Request) (any, error) {
 	created := []string{}
 	for range req.Count {
 		name := req.Name + "-" + randomHex(3)
-		if err := s.docker.run(ctx, runnerSpec{name, req.Target, req.Labels, tok}); err != nil {
+		if err := s.docker.run(ctx, runnerSpec{name, req.Target, req.Labels, tok, mem}); err != nil {
 			return nil, fmt.Errorf("%d runner(s) créé(s) sur %d : %w", len(created), req.Count, err)
 		}
 		created = append(created, name)

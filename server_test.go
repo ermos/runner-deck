@@ -19,6 +19,7 @@ type fakeDocker struct {
 
 func (f *fakeDocker) list(context.Context) ([]container, error) { return f.items, nil }
 func (f *fakeDocker) ensureImage(context.Context) error         { return nil }
+func (f *fakeDocker) memory(context.Context) (int, error)       { return 8192, nil }
 func (f *fakeDocker) run(_ context.Context, s runnerSpec) error {
 	f.specs = append(f.specs, s)
 	return nil
@@ -78,11 +79,11 @@ func TestRejectsForeignRequests(t *testing.T) {
 
 func TestCreate(t *testing.T) {
 	s, d, hits := setup(t)
-	w := do(s, "POST", "/api/runners", `{"target":"my-org","name":"ci","labels":"x, y","count":2}`, "secret")
+	w := do(s, "POST", "/api/runners", `{"target":"my-org","name":"ci","labels":"x, y","count":2,"memory":3.5}`, "secret")
 	if w.Code != 200 || len(d.specs) != 2 {
 		t.Fatalf("code %d, specs %v : %s", w.Code, d.specs, w.Body)
 	}
-	if got := d.specs[0]; got.Token != "REG" || got.Labels != "x,y" || got.Name == d.specs[1].Name {
+	if got := d.specs[0]; got.Token != "REG" || got.Memory != 3584 || got.Labels != "x,y" || got.Name == d.specs[1].Name {
 		t.Errorf("spec inattendue : %+v", got)
 	}
 	if (*hits)[0] != "POST /orgs/my-org/actions/runners/registration-token" {
@@ -90,10 +91,20 @@ func TestCreate(t *testing.T) {
 	}
 }
 
+func TestCreateRefusesMoreMemoryThanDocker(t *testing.T) {
+	s, d, hits := setup(t)
+	d.items[0].Memory = 4096 // sur 8192
+	w := do(s, "POST", "/api/runners", `{"target":"me/repo","name":"ci","count":2,"memory":2.5}`, "secret")
+	if w.Code != 400 || len(d.specs) != 0 || len(*hits) != 0 {
+		t.Errorf("accepté à tort : code %d, %v, %v", w.Code, d.specs, *hits)
+	}
+}
+
 func TestValidation(t *testing.T) {
 	for _, c := range []createRequest{
-		{"", "n", "", 1}, {"a/b/c", "n", "", 1}, {"a/..", "n", "", 1}, {"a?x", "n", "", 1},
-		{"a/b", "-rm", "", 1}, {"a/b", "n", "x;y", 1}, {"a/b", "n", "", 0}, {"a/b", "n", "", 11},
+		{"", "n", "", 1, 2}, {"a/b/c", "n", "", 1, 2}, {"a/..", "n", "", 1, 2}, {"a?x", "n", "", 1, 2},
+		{"a/b", "-rm", "", 1, 2}, {"a/b", "n", "x;y", 1, 2}, {"a/b", "n", "", 0, 2}, {"a/b", "n", "", 11, 2},
+		{"a/b", "n", "", 1, 0.5}, {"a/b", "n", "", 1, 65},
 	} {
 		if c.validate() == nil {
 			t.Errorf("accepté à tort : %+v", c)
@@ -162,8 +173,8 @@ func TestStaysAliveWhileWindowOpen(t *testing.T) {
 }
 
 func TestParseContainers(t *testing.T) {
-	got := parseContainers("ci-1\trunning\tUp 2 minutes\tme/repo\tx,y\r\nci-2\texited\tExited (0)\torg\t\n")
-	if len(got) != 2 || got[0].Labels != "x,y" || got[1].Target != "org" || got[1].Labels != "" {
+	got := parseContainers("ci-1\trunning\tUp 2 minutes\tme/repo\tx,y\t3584\r\nci-2\texited\tExited (0)\torg\t\t\n")
+	if len(got) != 2 || got[0].Labels != "x,y" || got[0].Memory != 3584 || got[1].Target != "org" || got[1].Labels != "" {
 		t.Errorf("analyse incorrecte : %+v", got)
 	}
 }

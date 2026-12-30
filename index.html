@@ -13,7 +13,7 @@ main { max-width:1040px; margin:0 auto; padding:24px; }
 h1 { font-size:20px; margin:0 0 20px; }
 h2 { font-size:16px; margin:0 0 12px; }
 section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:20px; margin-bottom:20px; }
-form { display:grid; grid-template-columns:2fr 1fr 1.4fr 90px auto; gap:12px; align-items:end; }
+form { display:grid; grid-template-columns:2fr 1fr 1.2fr 80px 90px auto; gap:12px; align-items:end; }
 label { display:block; font-size:13px; color:var(--dim); }
 input { width:100%; margin-top:4px; padding:8px 10px; font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:6px; }
 button { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--line); background:transparent; color:var(--text); cursor:pointer; white-space:nowrap; }
@@ -62,8 +62,9 @@ pre { height:55vh; overflow:auto; background:var(--bg); padding:12px; border-rad
         <datalist id="targets"></datalist>
       </label>
       <label>Nom <input id="name" value="local" required maxlength="50"></label>
-      <label>Labels en plus <input id="labels" placeholder="docker,rapide"></label>
+      <label>Labels en plus <input id="labels" placeholder="rapide"></label>
       <label>Nombre <input id="count" type="number" min="1" max="10" value="1" required></label>
+      <label>RAM (Go) <input id="memory" type="number" min="1" max="64" step="0.5" value="3.5" required title="Maximum par runner, conteneurs des jobs compris"></label>
       <button class="main" id="go">Lancer</button>
     </form>
     <p id="hint">Dans ton workflow : <code>runs-on: self-hosted</code></p>
@@ -249,7 +250,7 @@ $("target").oninput = () => {
   const t = targets.find(t => t.name === $("target").value);
   const risky = !!(t && t.public);
   $("hint").className = risky ? "warn" : "";
-  if (risky) $("hint").textContent = "Dépôt public : une pull request venue d'un fork peut exécuter du code sur ce runner. Exige une approbation dans Settings > Actions.";
+  if (risky) $("hint").textContent = "Dépôt public : une pull request venue d'un fork peut exécuter du code sur ce runner, qui a des droits étendus dans Docker. Exige une approbation dans Settings > Actions.";
   else $("hint").innerHTML = "Dans ton workflow : <code>runs-on: self-hosted</code>";
 };
 
@@ -258,7 +259,7 @@ $("form").onsubmit = async e => {
   actionError = ""; showErrors();
   $("go").disabled = true; $("go").textContent = "Lancement…";
   try {
-    await api("runners", { target: $("target").value.trim(), name: $("name").value.trim(), labels: $("labels").value, count: +$("count").value });
+    await api("runners", { target: $("target").value.trim(), name: $("name").value.trim(), labels: $("labels").value, count: +$("count").value, memory: +$("memory").value });
   } catch (err) { actionError = err.message; }
   $("go").disabled = false; $("go").textContent = "Lancer";
   refresh(); showErrors();
