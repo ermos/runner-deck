@@ -29,6 +29,18 @@ jobs:
 
 Fermer la fenêtre n'arrête pas les runners. Ils redémarrent avec Docker tant que tu ne les as pas arrêtés.
 
+## PC seulement
+
+La fenêtre liste aussi les runners externes (serveurs, autres machines). GitHub ne permet pas de les désactiver à distance : la case **PC seulement** envoie donc les jobs vers ce PC en posant la variable `RUNNER_DECK` sur les dépôts dont un workflow l'utilise, sur la branche par défaut :
+
+```yaml
+    runs-on: ${{ vars.RUNNER_DECK || 'self-hosted' }}
+```
+
+- La variable n'est posée que si un runner de ce PC est en ligne. Elle est retirée à la fermeture de la fenêtre et reposée au lancement suivant.
+- Laisse sur tes serveurs les jobs qui ont besoin de Docker, avec un label à eux : `runs-on: [self-hosted, vps]`.
+- Si le PC s'éteint brutalement, la variable reste en place et les jobs attendent. Relance runner-deck, ou supprime-la : `gh variable delete RUNNER_DECK -R propriétaire/dépôt`.
+
 ## Sécurité
 
 - **Dépôts publics :** une pull request venue d'un fork peut exécuter du code sur ton runner. Préfère les dépôts privés, ou exige une approbation pour tous les contributeurs externes.

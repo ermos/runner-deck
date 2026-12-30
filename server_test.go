@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +47,7 @@ func setup(t *testing.T) (*server, *fakeDocker, *[]string) {
 	t.Cleanup(api.Close)
 	gh := &gitHub{base: api.URL, http: api.Client(), token: func(context.Context) (string, error) { return "x", nil }}
 	d := &fakeDocker{items: []container{{Name: "a", State: "running", Target: "me/repo"}, {Name: "b", State: "running", Target: "me/repo"}}}
-	return newServer("local", "secret", gh, d), d, &hits
+	return newServer("local", "secret", gh, d, filepath.Join(t.TempDir(), "state.json")), d, &hits
 }
 
 func do(s *server, method, path, body, token string) *httptest.ResponseRecorder {
@@ -119,14 +120,22 @@ func TestRemove(t *testing.T) {
 	}
 }
 
-func TestListStatus(t *testing.T) {
-	s, _, _ := setup(t)
-	var out struct{ Runners []Runner }
+func TestListGroupsLocalAndExternal(t *testing.T) {
+	s, d, _ := setup(t)
+	d.items = d.items[:1] // « b » n'est plus un conteneur d'ici : il devient externe
+	var out struct{ Groups []group }
 	if err := json.Unmarshal(do(s, "GET", "/api/runners", "", "secret").Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Runners) != 2 || out.Runners[0].GitHub != "online" || out.Runners[1].GitHub != "busy" {
-		t.Errorf("états inattendus : %+v", out.Runners)
+	if len(out.Groups) != 1 || out.Groups[0].Target != "me/repo" {
+		t.Fatalf("groupes inattendus : %+v", out.Groups)
+	}
+	g := out.Groups[0]
+	if len(g.Local) != 1 || g.Local[0].Name != "a" || g.Local[0].GitHub != "online" {
+		t.Errorf("runners du PC : %+v", g.Local)
+	}
+	if len(g.External) != 1 || g.External[0].Name != "b" || g.External[0].GitHub != "busy" {
+		t.Errorf("runners externes : %+v", g.External)
 	}
 }
 

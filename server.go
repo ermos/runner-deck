@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strings"
@@ -40,14 +41,21 @@ type server struct {
 	docker      containers
 	mux         *http.ServeMux
 	activity    *activity
+	reserve     *reserver
+
+	cacheMu sync.Mutex
+	cache   map[string][]ghRunner // derniers runners vus sur GitHub, par cible
 }
 
-func newServer(host, token string, gh *gitHub, d containers) *server {
-	s := &server{host: host, token: token, gh: gh, docker: d, mux: http.NewServeMux(), activity: newActivity(time.Now())}
+func newServer(host, token string, gh *gitHub, d containers, state string) *server {
+	s := &server{host: host, token: token, gh: gh, docker: d, mux: http.NewServeMux(), activity: newActivity(time.Now()),
+		reserve: newReserver(gh, d, state), cache: map[string][]ghRunner{}}
 	s.mux.HandleFunc("GET /{$}", s.index)
 	s.mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "runner-deck") })
 	s.mux.HandleFunc("GET /api/alive", s.api(s.alive))
 	s.mux.HandleFunc("GET /api/targets", s.api(s.targets))
+	s.mux.HandleFunc("POST /api/scan", s.api(s.scan))
+	s.mux.HandleFunc("POST /api/reserve", s.api(s.setReserve))
 	s.mux.HandleFunc("GET /api/runners", s.api(s.list))
 	s.mux.HandleFunc("POST /api/runners", s.api(s.create))
 	s.mux.HandleFunc("POST /api/runners/{name}/{action}", s.api(s.action))
@@ -101,62 +109,148 @@ func (s *server) alive(r *http.Request) (any, error) {
 
 func (s *server) targets(r *http.Request) (any, error) { return s.gh.targets(r.Context()) }
 
+// group rassemble les runners d'un dépôt ou d'une organisation.
+type group struct {
+	Target   string      `json:"target"`
+	Local    []Runner    `json:"local"`
+	External []Runner    `json:"external"`
+	Reserved bool        `json:"reserved"` // « PC seulement » demandé
+	Reserve  reservation `json:"reserve"`
+	Error    string      `json:"error"`
+}
+
+func githubStatus(r ghRunner) string {
+	if r.Busy {
+		return "busy"
+	}
+	return r.Status
+}
+
 func (s *server) list(r *http.Request) (any, error) {
-	cs, err := s.docker.list(r.Context())
+	cs, dockerErr := s.docker.list(r.Context())
+	reserved := s.reserve.all()
+
+	groups := map[string]*group{}
+	add := func(t string) *group {
+		if groups[t] == nil {
+			groups[t] = &group{Target: t, Local: []Runner{}, External: []Runner{}}
+		}
+		return groups[t]
+	}
+	for _, c := range cs {
+		add(c.Target)
+	}
+	for t, x := range reserved {
+		g := add(t)
+		g.Reserved, g.Reserve, g.Error = true, x, x.Error
+	}
+
+	// Les cibles utilisées par ce PC sont relues à chaque fois, les autres
+	// viennent du dernier scan : cela ménage le quota de l'API.
+	live := sortedKeys(groups)
+	var mu sync.Mutex
+	_ = each(live, func(t string) error {
+		list, err := s.gh.runners(r.Context(), t)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			groups[t].Error = err.Error()
+			return nil
+		}
+		s.remember(t, list)
+		return nil
+	})
+	known := s.known()
+	for t, list := range known {
+		if len(list) > 0 {
+			add(t)
+		}
+	}
+
+	local := map[string]bool{}
+	for _, c := range cs {
+		local[c.Target+"\t"+c.Name] = true
+		g, status := groups[c.Target], "unknown"
+		if list, ok := known[c.Target]; ok && g.Error == "" {
+			status = "absent"
+			for _, x := range list {
+				if x.Name == c.Name {
+					status = githubStatus(x)
+				}
+			}
+		}
+		g.Local = append(g.Local, Runner{c.Name, c.Target, c.Labels, c.State, c.Detail, status})
+	}
+	out := []*group{}
+	for _, t := range sortedKeys(groups) {
+		g := groups[t]
+		for _, x := range known[t] {
+			if local[t+"\t"+x.Name] {
+				continue
+			}
+			var labels []string
+			for _, l := range x.Labels {
+				if l.Type != "read-only" {
+					labels = append(labels, l.Name)
+				}
+			}
+			g.External = append(g.External, Runner{Name: x.Name, Target: t, Labels: strings.Join(labels, ","), GitHub: githubStatus(x)})
+		}
+		out = append(out, g)
+	}
+	warning := ""
+	if dockerErr != nil {
+		warning = dockerErr.Error()
+	}
+	return map[string]any{"groups": out, "warning": warning}, nil
+}
+
+func (s *server) remember(target string, list []ghRunner) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	s.cache[target] = list
+}
+
+func (s *server) known() map[string][]ghRunner {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	return maps.Clone(s.cache)
+}
+
+// scan cherche les runners de toutes les cibles, y compris hors de ce PC.
+func (s *server) scan(r *http.Request) (any, error) {
+	found, err := s.gh.scan(r.Context())
 	if err != nil {
 		return nil, err
 	}
-	// Un seul appel GitHub par cible, en parallèle.
-	byTarget := map[string]map[string]ghRunner{}
-	for _, c := range cs {
-		byTarget[c.Target] = nil
-	}
-	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		warning string
-		names   []string
-	)
-	for t := range byTarget {
-		names = append(names, t)
-	}
-	for _, t := range names {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			list, err := s.gh.runners(r.Context(), t)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				warning = t + " : " + err.Error()
-				return
-			}
-			m := map[string]ghRunner{}
-			for _, x := range list {
-				m[x.Name] = x
-			}
-			byTarget[t] = m
-		}()
-	}
-	wg.Wait()
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	s.cache = found
+	return map[string]int{"targets": len(found)}, nil
+}
 
-	out := make([]Runner, 0, len(cs))
-	for _, c := range cs {
-		status := "unknown"
-		if m := byTarget[c.Target]; m != nil {
-			x, ok := m[c.Name]
-			switch {
-			case !ok:
-				status = "absent"
-			case x.Busy:
-				status = "busy"
-			default:
-				status = x.Status
-			}
-		}
-		out = append(out, Runner{c.Name, c.Target, c.Labels, c.State, c.Detail, status})
+func (s *server) setReserve(r *http.Request) (any, error) {
+	var req struct {
+		Target string `json:"target"`
+		On     bool   `json:"on"`
 	}
-	return map[string]any{"runners": out, "warning": warning}, nil
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<16)).Decode(&req); err != nil {
+		return nil, errors.New("requête invalide")
+	}
+	if err := validTarget(req.Target); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, s.reserve.set(context.WithoutCancel(r.Context()), req.Target, req.On)
+}
+
+func validTarget(target string) error {
+	parts := strings.Split(target, "/")
+	for _, p := range parts {
+		if len(parts) > 2 || !segmentRe.MatchString(p) || p == "." || p == ".." {
+			return errors.New("cible invalide : attendu « organisation » ou « propriétaire/dépôt »")
+		}
+	}
+	return nil
 }
 
 type createRequest struct {
@@ -168,14 +262,8 @@ type createRequest struct {
 
 func (c *createRequest) validate() error {
 	c.Labels = strings.ReplaceAll(c.Labels, " ", "")
-	parts := strings.Split(c.Target, "/")
-	if len(parts) > 2 {
-		return errors.New("cible invalide")
-	}
-	for _, p := range parts {
-		if !segmentRe.MatchString(p) || p == "." || p == ".." {
-			return errors.New("cible invalide : attendu « organisation » ou « propriétaire/dépôt »")
-		}
+	if err := validTarget(c.Target); err != nil {
+		return err
 	}
 	if !nameRe.MatchString(c.Name) {
 		return errors.New("nom invalide : lettres, chiffres, tirets, 50 caractères maximum")

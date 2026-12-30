@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -38,20 +40,28 @@ func main() {
 		}
 	}
 
-	srv := newServer(ln.Addr().String(), randomHex(32), newGitHub(), dockerCLI{})
+	srv := newServer(ln.Addr().String(), randomHex(32), newGitHub(), dockerCLI{}, statePath())
 	url := "http://" + ln.Addr().String()
 	fmt.Println("runner-deck :", url)
 
-	if *noWindow {
-		log.Fatal(http.Serve(ln, srv))
-	}
 	go func() { log.Fatal(http.Serve(ln, srv)) }()
+	if *noWindow {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		srv.reserve.run(ctx)
+		return
+	}
 	if !openWindow(url) {
 		fmt.Println("Ni Edge ni Chrome trouvé, ouvre cette adresse dans ton navigateur.")
-		select {}
+		srv.activity.begin() // pas de fenêtre à surveiller : tourne jusqu'à l'arrêt manuel
 	}
 	// Fenêtres fermées : on quitte. Les runners continuent dans Docker.
-	srv.activity.wait()
+	// Si une fenêtre se rouvre pendant le nettoyage, on repart pour un tour.
+	for !srv.activity.done(time.Now()) {
+		ctx, stop := context.WithCancel(context.Background())
+		go func() { srv.activity.wait(); stop() }()
+		srv.reserve.run(ctx)
+	}
 }
 
 func alreadyRunning() bool {

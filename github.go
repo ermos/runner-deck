@@ -21,10 +21,16 @@ type Target struct {
 }
 
 type ghRunner struct {
-	ID     int64  `json:"id"`
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Busy   bool   `json:"busy"`
+	ID     int64     `json:"id"`
+	Name   string    `json:"name"`
+	Status string    `json:"status"`
+	Busy   bool      `json:"busy"`
+	Labels []ghLabel `json:"labels"`
+}
+
+type ghLabel struct {
+	Name string `json:"name"`
+	Type string `json:"type"` // « read-only » ou « custom »
 }
 
 // gitHub parle à l'API avec le jeton de GitHub CLI : rien n'est stocké ici.
@@ -38,7 +44,7 @@ func newGitHub() *gitHub {
 	return &gitHub{
 		base:  "https://api.github.com",
 		http:  &http.Client{Timeout: 30 * time.Second},
-		token: ghToken,
+		token: cached(ghToken, time.Minute),
 	}
 }
 
@@ -73,11 +79,15 @@ func (e *apiError) Error() string {
 }
 
 func (g *gitHub) call(ctx context.Context, method, path string, out any) error {
+	return g.send(ctx, method, path, nil, out)
+}
+
+func (g *gitHub) send(ctx context.Context, method, path string, body io.Reader, out any) error {
 	tok, err := g.token(ctx)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, g.base+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, g.base+path, body)
 	if err != nil {
 		return err
 	}

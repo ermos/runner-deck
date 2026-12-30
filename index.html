@@ -25,12 +25,22 @@ button.danger { color:var(--bad); }
 #hint { margin:12px 0 0; font-size:13px; color:var(--dim); }
 #hint.warn { color:var(--warn); }
 #msg { padding:10px 14px; border:1px solid var(--bad); color:var(--bad); border-radius:8px; margin-bottom:20px; overflow-wrap:anywhere; }
-.row { display:grid; grid-template-columns:1fr 150px auto; gap:16px; align-items:center; padding:12px 0; border-top:1px solid var(--line); }
+.row { display:grid; grid-template-columns:1fr 150px 250px; gap:16px; align-items:center; padding:12px 0; border-top:1px solid var(--line); }
 .name { font-weight:600; overflow-wrap:anywhere; }
 .sub { font-size:13px; color:var(--dim); overflow-wrap:anywhere; }
 .status::before { content:""; display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--dim); margin-right:8px; }
 .status.ok::before { background:var(--accent); } .status.busy::before { background:var(--warn); } .status.bad::before { background:var(--bad); }
-.actions { display:flex; gap:8px; }
+.bar { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:4px; }
+.bar h2 { margin:0; }
+.group { padding:20px 0 8px; }
+.group + .group { border-top:1px solid var(--line); }
+.group h3 { font-size:15px; margin:0; overflow-wrap:anywhere; }
+.switch { display:flex; align-items:center; gap:8px; color:var(--text); font-size:14px; cursor:pointer; }
+.switch input { width:18px; height:18px; margin:0; accent-color:var(--accent); }
+.group .note { margin:0 0 10px; }
+.note.bad { color:var(--bad); }
+.row.off { opacity:.6; }
+.actions { display:flex; justify-content:flex-end; gap:8px; }
 .actions button { padding:5px 10px; font-size:13px; }
 dialog { width:min(900px,92vw); background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:20px; }
 dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -60,7 +70,7 @@ pre { height:55vh; overflow:auto; background:var(--bg); padding:12px; border-rad
   </section>
 
   <section>
-    <h2>Runners sur cette machine</h2>
+    <div class="bar"><h2>Runners par dépôt et organisation</h2><button id="scan">Actualiser</button></div>
     <div id="list"><p class="sub">Chargement…</p></div>
   </section>
 </main>
@@ -104,43 +114,82 @@ function el(tag, cls, text) {
 }
 
 function status(r) {
+  const online = { online: ["ok", "Prêt"], busy: ["busy", "Job en cours"] }[r.github];
+  if (!r.state) return online || ["", "Hors ligne"]; // runner externe
   if (r.state === "restarting") return ["bad", "Redémarre en boucle"];
   if (r.state !== "running") return ["", "Arrêté"];
-  return {
-    online: ["ok", "Prêt"], busy: ["busy", "Job en cours"],
-    offline: ["", "Connexion…"], absent: ["", "Enregistrement…"],
-  }[r.github] || ["", "État GitHub inconnu"];
+  return online || { offline: ["", "Connexion…"], absent: ["", "Enregistrement…"] }[r.github] || ["", "État GitHub inconnu"];
 }
 
 const pending = new Set();
 
-function render(runners) {
-  const box = $("list");
-  if (!runners.length) {
-    box.replaceChildren(el("p", "sub", "Aucun runner. Choisis un dépôt ou une organisation ci-dessus pour en lancer un."));
-    return;
-  }
-  box.replaceChildren(...runners.map(r => {
-    const row = el("div", "row"), info = el("div"), acts = el("div", "actions");
-    info.append(el("div", "name", r.name),
-      el("div", "sub", [r.target, r.labels, r.detail].filter(Boolean).join(" · ")));
-    const [cls, text] = status(r);
-    const button = (label, fn, c) => {
-      const b = el("button", c, label);
-      b.disabled = pending.has(r.name);
-      b.onclick = fn;
-      acts.append(b);
-    };
+function runnerRow(r, setAside) {
+  const row = el("div", "row"), info = el("div"), acts = el("div", "actions");
+  info.append(el("div", "name", r.name),
+    el("div", "sub", [r.state ? "Ce PC" : "Externe", r.labels, r.detail].filter(Boolean).join(" · ")));
+  const [cls, text] = status(r);
+  const button = (label, fn, c) => {
+    const b = el("button", c, label);
+    b.disabled = pending.has(r.name);
+    b.onclick = fn;
+    acts.append(b);
+  };
+  if (r.state) {
     const on = r.state === "running" || r.state === "restarting";
     button("Logs", () => openLogs(r.name));
     button(on ? "Arrêter" : "Démarrer", () => act(r.name, on ? "stop" : "start"));
     button("Supprimer", () => {
       if (confirm(`Supprimer ${r.name} de cette machine et de GitHub ?`)) act(r.name, "remove");
     }, "danger");
-    row.append(info, el("div", "status " + cls, text), acts);
-    return row;
-  }));
+  }
+  if (setAside) row.classList.add("off");
+  row.append(info, el("div", "status " + cls, text), acts);
+  return row;
 }
+
+function groupBox(g) {
+  const box = el("div", "group"), bar = el("div", "bar");
+  bar.append(el("h3", "", g.target));
+  if (g.local.length || g.reserved) {
+    const label = el("label", "switch"), check = el("input");
+    check.type = "checkbox";
+    check.checked = g.reserved;
+    check.disabled = pending.has("reserve " + g.target);
+    check.onchange = () => reserve(g.target, check);
+    label.append(check, "PC seulement");
+    bar.append(label);
+  }
+  box.append(bar);
+  const active = g.reserved && g.reserve.active;
+  if (active) box.append(el("p", "sub note", "Jobs réservés à ce PC tant que cette fenêtre est ouverte : " + g.reserve.repos.join(", ")));
+  else if (g.reserved) box.append(el("p", "sub note", "En pause : aucun runner de ce PC n'est prêt, les jobs partent normalement."));
+  if (g.error) box.append(el("p", "sub note bad", g.error));
+  box.append(...g.local.map(r => runnerRow(r)), ...g.external.map(r => runnerRow(r, active)));
+  return box;
+}
+
+let scanning = true;
+function render(groups) {
+  $("list").replaceChildren(...(groups.length ? groups.map(groupBox)
+    : [el("p", "sub", scanning ? "Recherche des runners…" : "Aucun runner. Choisis un dépôt ou une organisation ci-dessus pour en lancer un.")]));
+}
+
+async function reserve(target, check) {
+  const key = "reserve " + target;
+  pending.add(key); check.disabled = true; actionError = "";
+  try { await api("reserve", { target, on: check.checked }); }
+  catch (e) { actionError = target + " : " + e.message; }
+  pending.delete(key); last = "";
+  refresh(); showErrors();
+}
+
+async function scan() {
+  scanning = true; $("scan").disabled = true; $("scan").textContent = "Recherche…";
+  try { await api("scan", {}); } catch (e) { actionError = e.message; }
+  scanning = false; $("scan").disabled = false; $("scan").textContent = "Actualiser";
+  last = ""; refresh(); showErrors();
+}
+$("scan").onclick = () => { actionError = ""; scan(); };
 
 let last = "", refreshing = false;
 async function refresh() {
@@ -149,8 +198,8 @@ async function refresh() {
   try {
     const data = await api("runners");
     pollError = data.warning;
-    const key = JSON.stringify(data.runners) + [...pending];
-    if (key !== last) { last = key; render(data.runners); }
+    const key = JSON.stringify(data.groups) + [...pending];
+    if (key !== last) { last = key; render(data.groups); }
   } catch (e) { pollError = e.message; }
   finally { refreshing = false; }
   showErrors();
@@ -221,8 +270,8 @@ async function keepAlive() {
   setTimeout(keepAlive, 1000);
 }
 
-keepAlive(); loadTargets(); refresh();
-setInterval(refresh, 5000);
+keepAlive(); loadTargets(); refresh(); scan();
+setInterval(refresh, 10000);
 </script>
 </body>
 </html>

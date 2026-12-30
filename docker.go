@@ -101,7 +101,7 @@ func (dockerCLI) run(ctx context.Context, s runnerSpec) error {
 		"RUNNER_URL=https://github.com/" + s.Target,
 		"RUNNER_TOKEN=" + s.Token,
 		"RUNNER_NAME=" + s.Name,
-		"RUNNER_LABELS=" + s.Labels,
+		"RUNNER_LABELS=" + strings.TrimSuffix(pcLabel+","+s.Labels, ","),
 	}
 	_, err := docker(ctx, env, "run", "-d", "--name", s.Name, "--hostname", s.Name,
 		"--restart", "unless-stopped",
